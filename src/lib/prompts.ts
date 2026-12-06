@@ -34,6 +34,8 @@ export function buildStoryPrompt(opts: {
   adultMode: boolean;
   isFirstMessage: boolean;
   greeting: string | null;
+  lorePrompt?: string | null;
+  memoryPrompt?: string | null;
 }): string {
   const charPrompt = opts.systemPrompt
     ? `【角色設定】${opts.systemPrompt}`
@@ -51,7 +53,9 @@ export function buildStoryPrompt(opts: {
       '{adultPrompt}',
       opts.adultMode ? ADULT_RULES : '保持浪漫但克制，避免露骨內容。'
     )
-    .replace('{scenePrompt}', scenePrompt);
+    .replace('{scenePrompt}', scenePrompt) +
+    (opts.lorePrompt ? `\n\n${opts.lorePrompt}` : '') +
+    (opts.memoryPrompt ? `\n\n${opts.memoryPrompt}` : '');
 }
 
 export function buildDmPrompt(opts: {
@@ -59,14 +63,27 @@ export function buildDmPrompt(opts: {
   userPersona: string | null;
   nickname: string;
   adultMode: boolean;
+  lorePrompt?: string | null;
+  memoryPrompt?: string | null;
 }): string {
-  return DM_SYSTEM.replace('{nickname}', opts.nickname)
-    .replace('{charPrompt}', opts.systemPrompt ? `【角色設定】${opts.systemPrompt}` : '')
-    .replace('{personaPrompt}', opts.userPersona ? `【玩家的身分】${opts.userPersona}` : '')
-    .replace(
-      '{adultPrompt}',
-      opts.adultMode ? ADULT_RULES : '保持輕鬆但克制，避免露骨內容。'
-    );
+  return (
+    DM_SYSTEM.replace('{nickname}', opts.nickname)
+      .replace('{charPrompt}', opts.systemPrompt ? `【角色設定】${opts.systemPrompt}` : '')
+      .replace('{personaPrompt}', opts.userPersona ? `【玩家的身分】${opts.userPersona}` : '')
+      .replace(
+        '{adultPrompt}',
+        opts.adultMode ? ADULT_RULES : '保持輕鬆但克制，避免露骨內容。'
+      ) +
+    (opts.lorePrompt ? `\n${opts.lorePrompt}` : '') +
+    (opts.memoryPrompt ? `\n${opts.memoryPrompt}` : '')
+  );
+}
+
+export function buildMemoryPrompt(memories: string[]): string {
+  if (memories.length === 0) return '';
+  return `【關於玩家的長期記憶（請自然運用，不要逐字複述）】\n${memories
+    .map((m) => `- ${m}`)
+    .join('\n')}`;
 }
 
 export const GENERATE_SYSTEM = `你是角色人設生成器。根據關鍵字生成 AI 伴侣角色人設，用繁體中文，輸出 JSON（不要 markdown 圍籬）：

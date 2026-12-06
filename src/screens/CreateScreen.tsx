@@ -1,6 +1,9 @@
 import { useState } from 'react';
-import { Sparkles, Loader2, ChevronDown } from 'lucide-react';
+import { Sparkles, Loader2, ChevronDown, BookOpen } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import LorebookManager from './LorebookManager';
+import LorebookLinkPicker from '../components/LorebookLinkPicker';
+import CharacterWizard from './CharacterWizard';
 import { callOpenRouter, DEFAULT_MODEL } from '../lib/openrouter';
 import { GENERATE_SYSTEM } from '../lib/prompts';
 import type { UserSettings } from '../lib/types';
@@ -33,6 +36,9 @@ export default function CreateScreen({
   const [error, setError] = useState<string | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
   const [showManual, setShowManual] = useState(false);
+  const [subTab, setSubTab] = useState<'create' | 'lore'>('create');
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [linkedLorebookIds, setLinkedLorebookIds] = useState<string[]>([]);
 
   const set = (k: keyof typeof emptyForm) => (v: string) =>
     setForm((f) => ({ ...f, [k]: v }));
@@ -107,6 +113,7 @@ export default function CreateScreen({
         acquaintance_date: form.acquaintance_date || null,
         user_role: form.user_role || null,
         room_pin: form.room_pin || null,
+        linked_lorebook_ids: linkedLorebookIds,
       };
       const { error: e } = await supabase.from('characters').insert(payload);
       if (e) throw e;
@@ -118,13 +125,54 @@ export default function CreateScreen({
     }
   };
 
+  if (subTab === 'lore') {
+    return (
+      <div className="px-4 pt-6 pb-8 animate-fade-in max-w-lg mx-auto">
+        <LorebookManager onDone={() => setSubTab('create')} />
+      </div>
+    );
+  }
+
+  if (wizardOpen) {
+    return (
+      <CharacterWizard
+        settings={settings}
+        onClose={() => setWizardOpen(false)}
+        onSaved={() => {
+          setWizardOpen(false);
+          onSaved();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="px-4 pt-6 pb-8 animate-fade-in max-w-lg mx-auto">
-      <h1 className="text-2xl font-bold text-white mb-4">創作角色</h1>
+      <div className="flex items-center justify-between mb-4">
+        <h1 className="text-2xl font-bold text-white">創作角色</h1>
+        <button
+          onClick={() => setSubTab('lore')}
+          className="flex items-center gap-1.5 text-sm text-accent-light px-3 py-1.5 rounded-full bg-base-800 active:scale-95 transition-transform"
+        >
+          <BookOpen size={15} /> 設定集
+        </button>
+      </div>
 
       <div className="card p-4 mb-5">
         <button
           className="btn-accent w-full py-3 flex items-center justify-center gap-2"
+          onClick={() => setWizardOpen(true)}
+        >
+          <Sparkles size={18} />
+          AI 互動捏角精靈
+        </button>
+        <div className="flex items-center gap-2 my-3">
+          <div className="flex-1 h-px bg-base-700" />
+          <span className="text-[10px] text-gray-600">或</span>
+          <div className="flex-1 h-px bg-base-700" />
+        </div>
+        <button
+          className="w-full py-3 flex items-center justify-center gap-2 rounded-full bg-base-800 text-gray-200 text-sm active:scale-95 transition-transform"
           onClick={handleGenerate}
           disabled={generating}
         >
@@ -197,6 +245,7 @@ export default function CreateScreen({
             value={form.room_pin}
             onChange={(e) => set('room_pin')(e.target.value.replace(/\D/g, ''))}
           />
+          <LorebookLinkPicker value={linkedLorebookIds} onChange={setLinkedLorebookIds} />
         </div>
       )}
 

@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { ArrowLeft, MessageCircle, Lock, Info, BookOpen } from 'lucide-react';
-import type { Character, ChatSession } from '../lib/types';
+import { useEffect, useState } from 'react';
+import { ArrowLeft, MessageCircle, Lock, Info, BookOpen, Link2, X } from 'lucide-react';
+import type { Character, ChatSession, Lorebook } from '../lib/types';
 import { supabase } from '../lib/supabase';
+import { ensureBuiltinLorebooks } from '../lib/lorebooks';
 import { charImage } from './HomeScreen';
 
 export default function CharacterDetail({
@@ -20,6 +21,29 @@ export default function CharacterDetail({
   const [pinError, setPinError] = useState<string | null>(null);
   const [showPin, setShowPin] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [lorebooks, setLorebooks] = useState<Lorebook[]>([]);
+  const [linkedIds, setLinkedIds] = useState<string[]>(character.linked_lorebook_ids ?? []);
+
+  useEffect(() => {
+    (async () => {
+      const { data: userData } = await supabase.auth.getUser();
+      const uid = userData.user?.id;
+      if (!uid) return;
+      const books = await ensureBuiltinLorebooks(uid);
+      setLorebooks(books);
+    })();
+  }, []);
+
+  const toggleLink = async (lb: Lorebook) => {
+    const next = linkedIds.includes(lb.id)
+      ? linkedIds.filter((id) => id !== lb.id)
+      : [...linkedIds, lb.id];
+    setLinkedIds(next);
+    await supabase
+      .from('characters')
+      .update({ linked_lorebook_ids: next })
+      .eq('id', character.id);
+  };
 
   const tags = (character.tags ?? '')
     .split(',')
@@ -110,6 +134,33 @@ export default function CharacterDetail({
             character.greeting || '這個角色還沒有寫開場白。'
           ) : (
             <>
+              <section className="mb-3">
+                <p className="text-accent-light text-xs mb-1.5 flex items-center gap-1">
+                  <Link2 size={12} /> 連結設定集
+                </p>
+                {lorebooks.filter((lb) => !lb.is_global).length === 0 ? (
+                  <p className="text-[11px] text-gray-600">尚無非全域設定集</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {lorebooks
+                      .filter((lb) => !lb.is_global)
+                      .map((lb) => {
+                        const linked = linkedIds.includes(lb.id);
+                        return (
+                          <button
+                            key={lb.id}
+                            onClick={() => toggleLink(lb)}
+                            className={`tag-pill transition-colors ${
+                              linked ? 'bg-accent text-white' : ''
+                            }`}
+                          >
+                            《{lb.title}》{linked ? ' ✓' : ''}
+                          </button>
+                        );
+                      })}
+                  </div>
+                )}
+              </section>
               {character.world_view && (
                 <section className="mb-3">
                   <p className="text-accent-light text-xs mb-1 flex items-center gap-1">

@@ -1,17 +1,32 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Flame, MoreVertical, Bookmark, X, Loader2, Sparkles } from 'lucide-react';
+import { ArrowLeft, Flame, MoreVertical, Bookmark, X, Loader2, Sparkles, Brain, Plus, Camera, Scissors } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { callOpenRouter, DEFAULT_MODEL } from '../lib/openrouter';
 import {
   buildStoryPrompt,
   buildDmPrompt,
+  buildMemoryPrompt,
   SUGGEST_SYSTEM,
   QUICK_COMMANDS,
 } from '../lib/prompts';
+import { selectLorebooks, LOREBOOK_PROMPT_HEADER } from '../lib/lorebooks';
+import {
+  loadMemories,
+  addMemory,
+  deleteMemory,
+  summarizeMemory,
+} from '../lib/memories';
+import MemoryPanel from '../components/MemoryPanel';
+import InteractionModal from '../components/InteractionModal';
+import InteractionCard, {
+  interactionEventText,
+  type InteractionPayload,
+} from '../components/InteractionCard';
+import ScreenshotPreview from '../components/ScreenshotPreview';
+import type { ChatSession, ChatMessage, Character, UserSettings, Lorebook, CharacterMemory } from '../lib/types';
 import { affectionStage, stageProgress, daysKnown } from '../lib/affection';
 import MessageBubble from '../components/MessageBubble';
 import SuggestModal from '../components/SuggestModal';
-import type { ChatSession, ChatMessage, Character, UserSettings } from '../lib/types';
 
 export default function ChatScreen({
   session,
@@ -41,6 +56,13 @@ export default function ChatScreen({
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [memories, setMemories] = useState<CharacterMemory[]>([]);
+  const [memPanelOpen, setMemPanelOpen] = useState(false);
+  const [lorebooks, setLorebooks] = useState<Lorebook[]>([]);
+  const [interactOpen, setInteractOpen] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [shotOpen, setShotOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const apiKey = settings?.openrouter_api_key ?? '';
@@ -75,6 +97,28 @@ export default function ChatScreen({
   }, [session.id]);
 
   useEffect(() => {
+    (async () => {
+      if (!character) return;
+      try {
+        const mems = await loadMemories(character.id);
+        setMemories(mems);
+      } catch {
+        setMemories([]);
+      }
+    })();
+  }, [character?.id]);
+
+  useEffect(() => {
+    (async () => {
+      const { data: userData } = await supabase.auth.getUser();
+      const uid = userData.user?.id;
+      if (!uid) return;
+      const books = await ensureBuiltinLorebooks(uid);
+      setLorebooks(books);
+    })();
+  }, []);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
 
@@ -105,13 +149,37 @@ export default function ChatScreen({
     updateSession({ mode: m });
   };
 
-  const systemPromptFor = (msgCount: number) => {
+  const systemPromptFor = (history: ChatMessage[]) => {
+    const msgCount = history.length;
+    const recentTexts = history.slice(-3).map((m) => m.content);
+    const activeBooks = selectLorebooks(
+      lorebooks,
+      character?.linked_lorebook_ids ?? [],
+      recentTexts
+    );
+    const lorePrompt = activeBooks.length
+      ? `${LOREBOOK_PROMPT_HEADER}\n${activeBooks
+          .map((lb) => `《${lb.title}》\n${lb.content ?? ''}`)
+          .join('\n\n')}`
+      : null;
+    const memoryPrompt = buildMemoryPrompt(
+      memories.filter((m) => m.is_pinned).map((m) => m.content)
+        .concat(
+          memories
+            .filter((m) => !m.is_pinned)
+            .slice(0, 5)
+            .map((m) => m.content)
+        )
+        .slice(0, 10)
+    );
     if (mode === 'dm') {
       return buildDmPrompt({
         systemPrompt: character?.system_prompt ?? null,
         userPersona: character?.user_role || settings?.user_persona || null,
         nickname,
         adultMode,
+        lorePrompt,
+        memoryPrompt,
       });
     }
     return buildStoryPrompt({
@@ -122,6 +190,8 @@ export default function ChatScreen({
       adultMode,
       isFirstMessage: msgCount <= 1,
       greeting: character?.greeting ?? null,
+      lorePrompt,
+      memoryPrompt,
     });
   };
 
@@ -129,7 +199,7 @@ export default function ChatScreen({
     const res = await callOpenRouter({
       apiKey,
       model,
-      systemPrompt: systemPromptFor(history.length),
+      systemPrompt: systemPromptFor(history),
       history: history.map((m) => ({ role: m.role, content: m.content })),
     });
     return res;
@@ -191,10 +261,103 @@ export default function ChatScreen({
         updateSession({ affection: next });
       }
       updateSession({ updated_at: new Date().toISOString() });
+
+      if (character && withUser.length > 0 && withUser.length % 10 === 0) {
+        summarizeInBackground(withUser);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '傳送失敗，請再試一次');
     } finally {
       setSending(false);
+    }
+  };
+
+  const sendInteraction = async (payload: InteractionPayload) => {
+    setInteractOpen(false);
+    const eventText = interactionEventText(payload);
+    const cardContent = `__interaction__:${JSON.stringify(payload)}`;
+    const eventMsg: ChatMessage = {
+      id: `local-${Date.now()}`,
+      user_id: session.user_id,
+      session_id: session.id,
+      role: 'user',
+      content: cardContent,
+      bookmarked: false,
+      branched_from: null,
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, eventMsg]);
+    setSending(true);
+    try {
+      const { data: saved, error: e } = await supabase
+        .from('messages')
+        .insert({
+          user_id: session.user_id,
+          session_id: session.id,
+          role: 'user',
+          content: eventText,
+        })
+        .select()
+        .single();
+      if (e) throw e;
+      const history = [...messages, saved];
+      setMessages((prev) => prev.map((m) => (m.id === eventMsg.id ? saved : m)));
+      const reply = await callAI(history);
+      const { data: aiMsg, error: e2 } = await supabase
+        .from('messages')
+        .insert({
+          user_id: session.user_id,
+          session_id: session.id,
+          role: 'assistant',
+          content: reply,
+        })
+        .select()
+        .single();
+      if (e2) throw e2;
+      setMessages((prev) => [...prev, aiMsg]);
+      if (mode === 'story') {
+        const next = affection + 5;
+        setAffection(next);
+        updateSession({ affection: next });
+      }
+      updateSession({ updated_at: new Date().toISOString() });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '傳送失敗，請再試一次');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const toggleSelect = (id: string) => {
+    if (!selectMode) return;
+    setSelectedIds((prev) => {
+      if (prev.includes(id)) return prev.filter((v) => v !== id);
+      if (prev.length >= 15) return prev;
+      const msgIndex = messages.findIndex((m) => m.id === id);
+      if (msgIndex < 0 || messages[msgIndex].content.startsWith('__interaction__:')) return prev;
+      const first = messages.findIndex((m) => m.id === prev[0]);
+      if (first < 0) return [id];
+      const lo = Math.min(first, msgIndex);
+      const hi = Math.max(first + prev.length - 1, msgIndex);
+      if (hi - lo + 1 > 15) return prev;
+      return messages.slice(lo, hi + 1).map((m) => m.id);
+    });
+  };
+
+  const summarizeInBackground = async (history: ChatMessage[]) => {
+    if (!character || !apiKey) return;
+    const summary = await summarizeMemory(
+      apiKey,
+      model,
+      history.slice(-10).map((m) => ({ role: m.role, content: m.content })),
+      memories.map((m) => m.content)
+    );
+    if (!summary) return;
+    try {
+      const saved = await addMemory(character.id, summary, 'summary');
+      setMemories((prev) => [saved, ...prev]);
+    } catch {
+      // summarize is best-effort; ignore failures
     }
   };
 
@@ -346,6 +509,18 @@ export default function ChatScreen({
             火苗 18+
           </button>
           <button
+            onClick={() => setMemPanelOpen(true)}
+            className="p-2 text-gray-300 active:scale-90 transition-transform relative"
+            aria-label="記憶與備忘錄"
+          >
+            <Brain size={20} />
+            {memories.length > 0 && (
+              <span className="absolute top-0.5 right-0.5 min-w-3.5 h-3.5 px-0.5 rounded-full bg-accent text-white text-[8px] flex items-center justify-center">
+                {memories.length > 9 ? '9+' : memories.length}
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => setDrawerOpen(true)}
             className="p-2 text-gray-300 active:scale-90 transition-transform"
           >
@@ -395,24 +570,98 @@ export default function ChatScreen({
         </div>
       )}
 
+      {/* Screenshot select banner */}
+      {selectMode && (
+        <div className="flex items-center justify-between px-4 py-2 bg-accent/10 text-accent-light text-xs">
+          <span className="flex items-center gap-1">
+            <Scissors size={13} /> 截圖模式：勾選連續對話（{selectedIds.length}/15）
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                if (selectedIds.length > 0) setShotOpen(true);
+              }}
+              disabled={selectedIds.length === 0}
+              className="px-2.5 py-1 rounded-full bg-accent text-white disabled:opacity-40"
+            >
+              生成長圖
+            </button>
+            <button
+              onClick={() => {
+                setSelectMode(false);
+                setSelectedIds([]);
+              }}
+              className="p-1"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Messages */}
       <div className="flex-1 px-4 py-3 space-y-3">
-        {visible.map((m, i) => (
-          <MessageBubble
-            key={m.id}
-            role={m.role}
-            content={m.content}
-            bookmarked={m.bookmarked}
-            showNarration={mode === 'story' && showNarration}
-            minimal={mode === 'dm'}
-            onRegenerate={() => regenerate(i)}
-            onEdit={(c) => editMessage(m.id, c)}
-            onDelete={() => deleteMessage(m.id)}
-            onBookmark={() => toggleBookmark(m.id)}
-            onBranch={() => branchFrom(i)}
-            onRewind={() => rewindTo(i)}
-          />
-        ))}
+        {visible.map((m, i) => {
+          const isInteraction = m.content.startsWith('__interaction__:');
+          if (isInteraction) {
+            let payload: InteractionPayload | null = null;
+            try {
+              payload = JSON.parse(m.content.slice('__interaction__:'.length));
+            } catch {
+              payload = null;
+            }
+            if (payload) {
+              return (
+                <div
+                  key={m.id}
+                  className={`flex justify-end ${
+                    selectMode ? 'cursor-pointer' : ''
+                  }`}
+                  onClick={() => toggleSelect(m.id)}
+                >
+                  <div
+                    className={`rounded-2xl ${
+                      selectMode && selectedIds.includes(m.id)
+                        ? 'ring-2 ring-accent'
+                        : ''
+                    }`}
+                  >
+                    <InteractionCard payload={payload} />
+                  </div>
+                </div>
+              );
+            }
+          }
+          return (
+            <div
+              key={m.id}
+              className={selectMode ? 'cursor-pointer' : ''}
+              onClick={() => toggleSelect(m.id)}
+            >
+              <div
+                className={`rounded-2xl ${
+                  selectMode && selectedIds.includes(m.id)
+                    ? 'ring-2 ring-accent'
+                    : ''
+                }`}
+              >
+                <MessageBubble
+                  role={m.role}
+                  content={m.content}
+                  bookmarked={m.bookmarked}
+                  showNarration={mode === 'story' && showNarration}
+                  minimal={mode === 'dm'}
+                  onRegenerate={() => regenerate(i)}
+                  onEdit={(c) => editMessage(m.id, c)}
+                  onDelete={() => deleteMessage(m.id)}
+                  onBookmark={() => toggleBookmark(m.id)}
+                  onBranch={() => branchFrom(i)}
+                  onRewind={() => rewindTo(i)}
+                />
+              </div>
+            </div>
+          );
+        })}
         {sending && (
           <div className="flex items-center gap-2 text-gray-500 text-xs pl-2">
             <Loader2 size={14} className="animate-spin" />
@@ -445,6 +694,23 @@ export default function ChatScreen({
           </div>
         )}
         <div className="flex items-end gap-2">
+          <button
+            onClick={() => setInteractOpen(true)}
+            className="shrink-0 h-10 w-10 rounded-full bg-base-700 flex items-center justify-center text-accent-light active:scale-95 transition-transform"
+            aria-label="生活互動"
+          >
+            <Plus size={20} />
+          </button>
+          <button
+            onClick={() => {
+              setSelectMode(true);
+              setSelectedIds([]);
+            }}
+            className="shrink-0 h-10 w-10 rounded-full bg-base-700 flex items-center justify-center text-gray-400 active:scale-95 transition-transform"
+            aria-label="範圍截圖"
+          >
+            <Camera size={18} />
+          </button>
           <button
             onClick={findInspiration}
             className="shrink-0 h-10 px-3 rounded-full bg-base-700 flex items-center gap-1 text-xs text-accent-light active:scale-95 transition-transform"
@@ -535,6 +801,42 @@ export default function ChatScreen({
             </button>
           </div>
         </div>
+      )}
+
+      {/* Memory panel */}
+      {memPanelOpen && character && (
+        <MemoryPanel
+          characterId={character.id}
+          memories={memories}
+          onAdd={async (content) => {
+            const saved = await addMemory(character.id, content, 'memo');
+            setMemories((prev) => [saved, ...prev]);
+          }}
+          onDelete={async (id) => {
+            await deleteMemory(id);
+            setMemories((prev) => prev.filter((m) => m.id !== id));
+          }}
+          onClose={() => setMemPanelOpen(false)}
+        />
+      )}
+
+      {/* Interaction modal */}
+      {interactOpen && (
+        <InteractionModal onSend={sendInteraction} onClose={() => setInteractOpen(false)} />
+      )}
+
+      {/* Screenshot preview */}
+      {shotOpen && (
+        <ScreenshotPreview
+          messages={messages.filter((m) => selectedIds.includes(m.id))}
+          characterName={character?.name ?? '聊天'}
+          characterAvatar={character?.avatar_url ?? null}
+          onClose={() => {
+            setShotOpen(false);
+            setSelectMode(false);
+            setSelectedIds([]);
+          }}
+        />
       )}
 
       {/* Suggestions modal */}
